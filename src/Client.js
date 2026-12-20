@@ -150,8 +150,8 @@ class Client extends EventEmitter {
 
             const needAuthHandle = await this.pupPage.waitForFunction(
                 () => {
-                    const state =
-                        window.require?.('WAWebSocketModel')?.Socket?.state;
+                    const state = window.require('WAWebBackendEventBus')
+                        .BackendEventBus.socketState;
                     if (
                         !state ||
                         state === 'OPENING' ||
@@ -241,34 +241,51 @@ class Client extends EventEmitter {
                         const identityKeyB64 = window
                             .require('WABase64')
                             .encodeB64(registrationInfo.identityKeyPair.pubKey);
-                        const advSecretKey = await window
-                            .require('WAWebUserPrefsMultiDevice')
-                            .getADVSecretKey();
+                        const MultiDevice = window.require(
+                            'WAWebUserPrefsMultiDevice',
+                        );
+                        const Conn = window.require('WAWebConnModel').Conn;
                         const platform = window.require(
                             'WAWebCompanionRegClientUtils',
                         ).DEVICE_PLATFORM;
-                        const getQR = (ref) =>
-                            ref +
-                            ',' +
-                            staticKeyB64 +
-                            ',' +
-                            identityKeyB64 +
-                            ',' +
-                            advSecretKey +
-                            ',' +
-                            platform;
+                        // Mirrors WAWebLinkDeviceQrcode: a phone rejects the unprefixed code from a browser gated into the prefix.
+                        const prefix = window
+                            .require('WAWebNativeCameraQRLinkedDeviceUtils')
+                            ?.isNativeCameraQRLinkedDeviceTest()
+                            ? 'https://wa.me/settings/linked_devices#'
+                            : '';
 
-                        const onRefChange = (_, ref) => {
+                        let lastQR;
+                        const onRefChange = async () => {
+                            const ref = Conn.ref;
                             if (ref == null) return;
-                            window.onQRChangedEvent(getQR(ref));
+                            const qr =
+                                prefix +
+                                ref +
+                                ',' +
+                                staticKeyB64 +
+                                ',' +
+                                identityKeyB64 +
+                                ',' +
+                                (await MultiDevice.getADVSecretKey()) +
+                                ',' +
+                                platform;
+                            if (qr === lastQR) return;
+                            lastQR = qr;
+                            window.onQRChangedEvent(qr);
                         };
 
-                        window.onQRChangedEvent(
-                            getQR(window.require('WAWebConnModel').Conn.ref),
-                        ); // initial qr
-                        window
-                            .require('WAWebConnModel')
-                            .Conn.on('change:ref', onRefChange); // future QR changes
+                        await onRefChange(); // initial qr
+                        Conn.on('change:ref', onRefChange); // future QR changes
+                        // A QR refresh rotates the ADV secret after the ref.
+                        MultiDevice.advSecretEventEmitter.on(
+                            'change',
+                            onRefChange,
+                        );
+
+                        // The logged-out app has no Stream model; its scan navigates away instead.
+                        if (window.location.pathname.startsWith('/login'))
+                            return;
 
                         // The synced handler subscribes too late for a scan.
                         const { Stream, StreamMode } =
@@ -282,11 +299,13 @@ class Client extends EventEmitter {
 
                         // Remove QR listener once authentication succeeds
                         window
-                            .require('WAWebSocketModel')
-                            .Socket.on('change:hasSynced', () => {
-                                window
-                                    .require('WAWebConnModel')
-                                    .Conn.off('change:ref', onRefChange);
+                            .require('WAWebBackendEventBus')
+                            .BackendEventBus.on('open_socket_stream', () => {
+                                Conn.off('change:ref', onRefChange);
+                                MultiDevice.advSecretEventEmitter.off(
+                                    'change',
+                                    onRefChange,
+                                );
                             });
                     });
                 }
@@ -302,7 +321,9 @@ class Client extends EventEmitter {
                     ) {
                         // refresh qr code
                         await this.pupPage.evaluate(() => {
-                            window.require('WAWebCmd').Cmd.refreshQR();
+                            window
+                                .require('WAWebBackendEventBus')
+                                .BackendEventBus.triggerRefreshQR();
                         });
                     }
                 },
@@ -382,24 +403,38 @@ class Client extends EventEmitter {
             );
             if (abort.signal.aborted) return;
             await this.pupPage.evaluate(() => {
-                const Socket = window.require('WAWebSocketModel').Socket;
                 const Cmd = window.require('WAWebCmd').Cmd;
+                // The logged-out app at /login/ never loads the socket model; a scan there navigates to the full app.
+                const Socket = window.location.pathname.startsWith('/login')
+                    ? null
+                    : window.require('WAWebSocketModel').Socket;
 
                 const listeners = [
+                    Socket
+                        ? [
+                              Socket,
+                              'change:state',
+                              (_AppState, state) => {
+                                  window.onAuthAppStateChangedEvent(state);
+                              },
+                          ]
+                        : [
+                              window.require('WAWebBackendEventBus')
+                                  .BackendEventBus,
+                              'set_socket_state',
+                              (state) => {
+                                  window.onAuthAppStateChangedEvent(state);
+                              },
+                          ],
                     [
-                        Socket,
-                        'change:state',
-                        (_AppState, state) => {
-                            window.onAuthAppStateChangedEvent(state);
-                        },
-                    ],
-                    [
-                        Socket,
-                        'change:hasSynced',
-                        (_Socket, hasSynced) => {
-                            // Logout unsets it too; that is not an authentication.
-                            if (hasSynced === true)
-                                window.onAppStateHasSyncedEvent();
+                        Cmd,
+                        'offline_progress_update_from_bridge',
+                        () => {
+                            window.onOfflineProgressUpdateEvent(
+                                window
+                                    .require('WAWebOfflineHandler')
+                                    .OfflineMessageHandler.getOfflineDeliveryProgress(),
+                            );
                         },
                     ],
                     [
@@ -417,6 +452,16 @@ class Client extends EventEmitter {
                         },
                     ],
                 ];
+                if (Socket)
+                    listeners.push([
+                        Socket,
+                        'change:hasSynced',
+                        (_Socket, hasSynced) => {
+                            // Logout unsets it too; that is not an authentication.
+                            if (hasSynced === true)
+                                window.onAppStateHasSyncedEvent();
+                        },
+                    ]);
 
                 // Clean up old listeners to prevent accumulation on re-inject
                 if (window._wwjsListeners) {
@@ -434,7 +479,7 @@ class Client extends EventEmitter {
                 // If hasSynced is already true, Backbone won't fire change:hasSynced (no transition).
                 // If hasSynced is false, the listener above will catch the future transition.
                 if (
-                    Socket.hasSynced === true &&
+                    Socket?.hasSynced === true &&
                     window.WWebJS?.wired !== true
                 ) {
                     window.onAppStateHasSyncedEvent();
@@ -716,8 +761,8 @@ class Client extends EventEmitter {
                     clearInterval(window.codeInterval); // remove existing interval
                 }
                 window.codeInterval = setInterval(async () => {
-                    const state =
-                        window.require('WAWebSocketModel').Socket.state;
+                    const state = window.require('WAWebBackendEventBus')
+                        .BackendEventBus.socketState;
                     if (state != 'UNPAIRED' && state != 'UNPAIRED_IDLE') {
                         clearInterval(window.codeInterval);
                         return;
@@ -1483,6 +1528,8 @@ class Client extends EventEmitter {
      */
     async logout() {
         await this.pupPage.evaluate(() => {
+            // The logged-out app at /login/ has no session to end.
+            if (window.location.pathname.startsWith('/login')) return;
             return window.require('WAWebSocketModel').Socket.logout();
         });
         await this.pupBrowser.close();
@@ -2197,7 +2244,10 @@ class Client extends EventEmitter {
      */
     async getState() {
         return await this.pupPage.evaluate(() => {
-            return window.require('WAWebSocketModel').Socket.state ?? null;
+            return (
+                window.require('WAWebBackendEventBus').BackendEventBus
+                    .socketState ?? null
+            );
         });
     }
 
@@ -2425,7 +2475,9 @@ class Client extends EventEmitter {
      */
     async resetState() {
         await this.pupPage.evaluate(() => {
-            window.require('WAWebSocketModel').Socket.reconnect();
+            window
+                .require('WAWebBackendEventBus')
+                .BackendEventBus.triggerReconnectSocket();
         });
     }
 
