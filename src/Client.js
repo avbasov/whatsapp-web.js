@@ -256,6 +256,16 @@ class Client extends EventEmitter {
                             : '';
 
                         let lastQR;
+                        const emitQR = (qr) => {
+                            if (!qr || qr === lastQR) return;
+                            lastQR = qr;
+                            window.onQRChangedEvent(qr);
+                        };
+                        // The painted code is the authority; the rebuilt one only covers a page that has painted none.
+                        const paintedQR = () =>
+                            document
+                                .querySelector('[data-ref]')
+                                ?.getAttribute('data-ref');
                         const onRefChange = async () => {
                             const ref = Conn.ref;
                             if (ref == null) return;
@@ -270,10 +280,19 @@ class Client extends EventEmitter {
                                 (await MultiDevice.getADVSecretKey()) +
                                 ',' +
                                 platform;
-                            if (qr === lastQR) return;
-                            lastQR = qr;
-                            window.onQRChangedEvent(qr);
+                            if (!paintedQR()) emitQR(qr);
                         };
+
+                        window._wwjsQrObserver?.disconnect();
+                        const qrObserver = (window._wwjsQrObserver =
+                            new MutationObserver(() => emitQR(paintedQR())));
+                        qrObserver.observe(document.body, {
+                            subtree: true,
+                            childList: true,
+                            attributes: true,
+                            attributeFilter: ['data-ref'],
+                        });
+                        emitQR(paintedQR());
 
                         await onRefChange(); // initial qr
                         Conn.on('change:ref', onRefChange); // future QR changes
@@ -301,6 +320,7 @@ class Client extends EventEmitter {
                         window
                             .require('WAWebBackendEventBus')
                             .BackendEventBus.on('open_socket_stream', () => {
+                                qrObserver.disconnect();
                                 Conn.off('change:ref', onRefChange);
                                 MultiDevice.advSecretEventEmitter.off(
                                     'change',
